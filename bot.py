@@ -57,6 +57,7 @@ ADMIN_KB = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Новый конкурс")],
         [KeyboardButton(text="Статус"), KeyboardButton(text="Список")],
+        [KeyboardButton(text="Чеки")],
     ],
     resize_keyboard=True,
 )
@@ -95,8 +96,11 @@ def is_admin(user_id: int) -> bool:
 
 def build_status_text(state) -> str:
     lines = [f"<b>{state['title']}</b>", state["subtitle"], ""]
+    all_sold = True
     for i, v in enumerate(state["variants"], 1):
         free = sorted(v["free"])
+        if free:
+            all_sold = False
         free_str = ", ".join(map(str, free)) if free else "нет"
         prizes = f" | {v['prizes']}" if v.get("prizes") else ""
         lines.append(
@@ -104,7 +108,14 @@ def build_status_text(state) -> str:
             f"Номера {v['from_n']}–{v['to_n']}, {v['price']} ₽, бронь {v['minutes']} мин{prizes}\n"
             f"Свободные: {free_str}\n"
         )
-    lines.append("Нажми кнопку варианта, потом напиши номер.\nЧек — только в личку.")
+    if all_sold and state.get("variants"):
+        lines.append(
+            "\n<b>СТОП. Все билеты проданы.</b>\n"
+            "Ожидайте проверки администратором и рандомного розыгрыша, снятого на видео.\n"
+            "Розыгрыш в течение 24 часов."
+        )
+    else:
+        lines.append("Нажми кнопку варианта, потом напиши номер.\nЧек — только в личку.")
     return "\n".join(lines)
 
 
@@ -481,6 +492,7 @@ async def s_confirm(message: Message, state: FSMContext):
         st["sbp_comment"] = data["sbp_comment"]
         st["variants"] = data["variants"]
         st["seen_files"] = []
+        st["sold_out_sent"] = False
         save_state(st)
         if st.get("group_id"):
             text = build_status_text(st)
@@ -525,16 +537,32 @@ async def handle_check(message: Message):
                 return
             for vi, nums in found:
                 v = state["variants"][vi]
+                photo_file_id = message.photo[-1].file_id if message.photo else None
                 for num in nums:
                     data = v["reserved"].pop(str(num))
                     v["sold"][str(num)] = {
                         "user_id": message.from_user.id,
                         "username": data["username"],
                         "paid_at": now_msk().isoformat(),
+                        "check_file_id": photo_file_id,
                     }
             state["seen_files"].append(file_id)
             save_state(state)
             await update_status_message(state)
+            # Если всё продано — отдельное сообщение в группу
+            if state.get("group_id") and all(not v["free"] for v in state["variants"]) and not state.get("sold_out_sent"):
+                try:
+                    await bot.send_message(
+                        state["group_id"],
+                        f"<b>СТОП. Все билеты в розыгрыше «{state['title']}» проданы.</b>\n\n"
+                        "Ожидайте проверки администратором и рандомного розыгрыша, снятого на видео.\n"
+                        "Розыгрыш в течение 24 часов.",
+                        parse_mode="HTML",
+                    )
+                    state["sold_out_sent"] = True
+                    save_state(state)
+                except Exception as e:
+                    logging.warning(f"Не смог отправить стоп: {e}")
         all_nums = []
         for _, nums in found:
             all_nums.extend(nums)
@@ -542,6 +570,93 @@ async def handle_check(message: Message):
     except Exception as e:
         logging.exception("Ошибка в handle_check")
         await message.answer("Не смог принять чек. Попробуй ещё раз.")
+
+
+@dp.message(F.text == "Чеки")
+async def cmd_checks(message: Message):
+    if not is_admin(message.from_user.id) or message.chat.type != "private":
+        return
+    async with lock:
+        state = load_state()
+    sent_any = False
+    for vi, v in enumerate(state["variants"]):
+        for num_str, data in sorted(v["sold"].items(), key=lambda x: int(x[0])):
+            num = int(num_str)
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Ок", callback_data=f"ok_{vi}_{num}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"rej_{vi}_{num}"),
+            ]])
+            caption = f"Номер <b>{num}</b>\n{data['username']}\nОплачено: {data.get('paid_at', '')[:16]}"
+            if data.get("check_file_id"):
+                try:
+                    await bot.send_photo(
+                        message.chat.id,
+                        data["check_file_id"],
+                        caption=caption,
+                        parse_mode="HTML",
+                        reply_markup=kb,
+                    )
+                    sent_any = True
+                except Exception:
+                    await message.answer(f"Номер {num}: {data['username']} (фото не загрузилось)", reply_markup=kb)
+                    sent_any = True
+            else:
+                await message.answer(f"Номер {num}: {data['username']} (чек без фото)", reply_markup=kb, parse_mode="HTML")
+                sent_any = True
+    if not sent_any:
+        await message.answer("Пока нет принятых чеков.")
+
+
+@dp.callback_query(F.data.startswith("rej_"))
+async def cb_reject(query: CallbackQuery):
+    if not is_admin(query.from_user.id):
+        await query.answer()
+        return
+    try:
+        _, vi_str, num_str = query.data.split("_")
+        vi = int(vi_str)
+        num = int(num_str)
+    except Exception:
+        await query.answer("Ошибка")
+        return
+    async with lock:
+        state = load_state()
+        if vi >= len(state["variants"]):
+            await query.answer("Нет такого")
+            return
+        v = state["variants"][vi]
+        if str(num) not in v["sold"]:
+            await query.answer("Уже нет")
+            return
+        del v["sold"][str(num)]
+        if num not in v["free"]:
+            v["free"].append(num)
+            v["free"] = sorted(set(v["free"]))
+        save_state(state)
+        await update_status_message(state)
+    await query.answer("Отклонено, номер свободен")
+    try:
+        await query.message.edit_caption(caption=query.message.caption + "\n\n❌ Отклонено", reply_markup=None)
+    except Exception:
+        try:
+            await query.message.edit_text(query.message.text + "\n\n❌ Отклонено", reply_markup=None)
+        except Exception:
+            pass
+
+
+@dp.callback_query(F.data.startswith("ok_"))
+async def cb_ok(query: CallbackQuery):
+    if not is_admin(query.from_user.id):
+        await query.answer()
+        return
+    await query.answer("Ок")
+    try:
+        await query.message.edit_caption(caption=query.message.caption + "\n\n✅ Проверено", reply_markup=None)
+    except Exception:
+        try:
+            await query.message.edit_text(query.message.text + "\n\n✅ Проверено", reply_markup=None)
+        except Exception:
+            pass
 
 
 @dp.message(F.text)
