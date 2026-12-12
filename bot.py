@@ -103,11 +103,13 @@ def build_status_text(state) -> str:
             all_sold = False
         free_str = ", ".join(map(str, free)) if free else "нет"
         prizes = f" | {v['prizes']}" if v.get("prizes") else ""
+        lines.append("━━━━━━━━━━━━━━━━")
         lines.append(
             f"<b>{i}. {v['name']}</b>\n"
             f"Номера {v['from_n']}–{v['to_n']}, {v['price']} ₽, бронь {v['minutes']} мин{prizes}\n"
-            f"Свободные: {free_str}\n"
+            f"Свободные: {free_str}"
         )
+    lines.append("━━━━━━━━━━━━━━━━")
     if all_sold and state.get("variants"):
         lines.append(
             "\n<b>СТОП. Все билеты проданы.</b>\n"
@@ -115,7 +117,7 @@ def build_status_text(state) -> str:
             "Розыгрыш в течение 24 часов."
         )
     else:
-        lines.append("Нажми кнопку варианта, потом напиши номер.\nЧек — только в личку.")
+        lines.append("Нажмите кнопку варианта, потом напишите номер.\nЧек — только в личку.")
     return "\n".join(lines)
 
 
@@ -139,7 +141,7 @@ def payment_text(state, variant, amount, numbers):
         f"СБП: {state['sbp_phone']}\n"
         f"Получатель: {state['sbp_name']}\n"
         f"Подпись: {state['sbp_comment']}\n\n"
-        "Пришли сюда фото чека или PDF."
+        "Пришлите сюда фото чека или PDF."
     )
 
 
@@ -217,7 +219,7 @@ async def cmd_start(message: Message):
             await message.answer(
                 f"Вариант «{v['name']}».\n"
                 f"Номера {v['from_n']}–{v['to_n']}, цена {v['price']} ₽.\n"
-                "Напиши номер, например 3 или 1 4."
+                "Напишите номер, например 3 или 1 4."
             )
             return
         amount = len(user_reserves) * v["price"]
@@ -246,7 +248,7 @@ async def on_variant(callback: CallbackQuery):
     await callback.message.answer(
         f"Выбран: <b>{v['name']}</b>\n"
         f"Номера {v['from_n']}–{v['to_n']}, {v['price']} ₽\n\n"
-        "Напиши номер здесь или перейди в личку по кнопке.",
+        "Напишите номер здесь или перейдите в личку по кнопке.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="В личку", url=url)
@@ -302,7 +304,7 @@ async def cmd_setgroup(message: Message):
     if not is_admin(message.from_user.id):
         return
     if message.chat.type not in ("group", "supergroup"):
-        await message.answer("Пиши в группе.")
+        await message.answer("Пишите в группе.")
         return
     async with lock:
         state = load_state()
@@ -322,12 +324,12 @@ async def cmd_setgroup(message: Message):
 @dp.message(F.photo, lambda m: is_admin(m.from_user.id))
 async def admin_photo(message: Message):
     if message.chat.type not in ("group", "supergroup"):
-        await message.answer("Кидай картинку в группу.")
+        await message.answer("Пришлите картинку в группу.")
         return
     async with lock:
         state = load_state()
         if not state.get("group_id"):
-            await message.answer("Сначала напиши /setgroup в группе.")
+            await message.answer("Сначала напишите /setgroup в группе.")
             return
         text = build_status_text(state)
         kb = variant_keyboard(state)
@@ -350,7 +352,7 @@ async def cmd_newcontest(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     if message.chat.type != "private":
-        await message.answer("Пиши в личку.")
+        await message.answer("Пишите в личку.")
         return
     await state.set_state(NewContest.title)
     await state.update_data(variants=[])
@@ -457,7 +459,7 @@ async def s_vprizes(message: Message, state: FSMContext):
     })
     await state.update_data(variants=variants)
     await state.set_state(NewContest.more)
-    await message.answer("Добавить ещё вариант? Напиши «да» или «нет».")
+    await message.answer("Добавить ещё вариант? Напишите «да» или «нет».")
 
 
 @dp.message(NewContest.more)
@@ -471,7 +473,7 @@ async def s_more(message: Message, state: FSMContext):
     lines = [f"<b>{data['title']}</b>", data["subtitle"], ""]
     for i, v in enumerate(data["variants"], 1):
         lines.append(f"{i}. {v['name']}: {v['from_n']}–{v['to_n']}, {v['price']} ₽, {v['prizes'] or 'без призов'}")
-    lines.append("\nНапиши <b>да</b> чтобы запустить.")
+    lines.append("\nНапишите <b>да</b> чтобы запустить.")
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
@@ -490,19 +492,25 @@ async def s_confirm(message: Message, state: FSMContext):
         st["sbp_phone"] = data["sbp_phone"]
         st["sbp_name"] = data["sbp_name"]
         st["sbp_comment"] = data["sbp_comment"]
-        st["variants"] = data["variants"]
-        st["seen_files"] = []
+        # Добавляем новые варианты к существующим, не затирая старые
+        if "variants" not in st or not isinstance(st["variants"], list):
+            st["variants"] = []
+        st["variants"].extend(data["variants"])
+        st["seen_files"] = st.get("seen_files", [])
         st["sold_out_sent"] = False
         save_state(st)
         if st.get("group_id"):
-            text = build_status_text(st)
-            kb = variant_keyboard(st)
-            try:
-                sent = await bot.send_message(st["group_id"], text, parse_mode="HTML", reply_markup=kb)
-                st["status_message_id"] = sent.message_id
-                save_state(st)
-            except Exception as e:
-                logging.warning(e)
+            if st.get("status_message_id"):
+                await update_status_message(st)
+            else:
+                text = build_status_text(st)
+                kb = variant_keyboard(st)
+                try:
+                    sent = await bot.send_message(st["group_id"], text, parse_mode="HTML", reply_markup=kb)
+                    st["status_message_id"] = sent.message_id
+                    save_state(st)
+                except Exception as e:
+                    logging.warning(e)
     await message.answer("Конкурс запущен.")
 
 
@@ -515,7 +523,7 @@ def parse_numbers(text: str):
 async def handle_check(message: Message):
     try:
         if message.chat.type != "private":
-            await message.answer("Чек в личку.")
+            await message.answer("Чек — только в личку.")
             return
         file_id = message.photo[-1].file_unique_id if message.photo else (
             message.document.file_unique_id if message.document else None
@@ -549,6 +557,22 @@ async def handle_check(message: Message):
             state["seen_files"].append(file_id)
             save_state(state)
             await update_status_message(state)
+            # Собираем номера для сообщения в группу
+            all_nums = []
+            for _, nums in found:
+                all_nums.extend(nums)
+            # Пишем в группу подтверждение оплаты
+            if state.get("group_id") and all_nums:
+                name = get_user_name(message.from_user)
+                nums_str = ", ".join(map(str, sorted(all_nums)))
+                try:
+                    await bot.send_message(
+                        state["group_id"],
+                        f"Оплачено: номера <b>{nums_str}</b> — {name}. Удачи!",
+                        parse_mode="HTML",
+                    )
+                except Exception as e:
+                    logging.warning(f"Не смог написать в группу: {e}")
             # Если всё продано — отдельное сообщение в группу
             if state.get("group_id") and all(not v["free"] for v in state["variants"]) and not state.get("sold_out_sent"):
                 try:
@@ -569,7 +593,7 @@ async def handle_check(message: Message):
         await message.answer(f"Чек получен. Номера {', '.join(map(str, sorted(all_nums)))} закреплены.")
     except Exception as e:
         logging.exception("Ошибка в handle_check")
-        await message.answer("Не смог принять чек. Попробуй ещё раз.")
+        await message.answer("Не смог принять чек. Попробуйте ещё раз.")
 
 
 @dp.message(F.text == "Чеки")
@@ -727,7 +751,7 @@ async def handle_numbers(message: Message):
                 InlineKeyboardButton(text="Перейти к оплате", url=url)
             ]])
             await message.answer(
-                f"«{v['name']}»: номера <b>{nums_str}</b> на {v['minutes']} мин.\nНажми кнопку.",
+                f"«{v['name']}»: номера <b>{nums_str}</b> на {v['minutes']} мин.\nНажмите кнопку.",
                 reply_markup=kb,
                 parse_mode="HTML",
             )
@@ -735,7 +759,7 @@ async def handle_numbers(message: Message):
             await message.answer(f"Уже заняты: {taken}")
     except Exception as e:
         logging.exception("Ошибка в handle_numbers")
-        await message.answer("Что-то пошло не так. Попробуй ещё раз или напиши админу.")
+        await message.answer("Что-то пошло не так. Попробуйте ещё раз или напишите администратору.")
 
 
 @dp.message(F.new_chat_members)
