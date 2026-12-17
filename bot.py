@@ -49,6 +49,7 @@ from aiogram.types import (
 log = logging.getLogger("ugadai")
 MSK = ZoneInfo("Europe/Moscow")
 GROUPS = ("group", "supergroup")
+HOLD_MINUTES = 10
 PAY_FIELDS = ("sbp_phone", "sbp_name", "sbp_comment")
 PAGE = 5
 VAR_PAGE = 12
@@ -171,6 +172,7 @@ class Store:
         self.lock = threading.Lock()
         self.changed = asyncio.Event()
         self.opened = False
+        self.next_expiry = None
 
     def transaction(self, action):
         with self.lock:
@@ -204,6 +206,10 @@ class Store:
                     st["last_notice"] = st["admin_notice"] = ""
                     st["sold_out_sent"] = False
                 atomic_write(self.path, json.dumps(st, ensure_ascii=False, indent=2).encode())
+            self.next_expiry = min((
+                local(row["until"]) for v in st["variants"] for row in v["reserved"].values()
+                if not row.get("check_received")
+            ), default=None)
             self.opened = True
             return result, dirty
 
@@ -338,10 +344,12 @@ def link(label, payload):
 
 def variant_kb(st, page=0, group=False):
     variants = st["variants"]
+    if len(variants) < 2 or not any(v["free"] for v in variants):
+        return None
     start = page * VAR_PAGE
     rows = [
-        [button(f"{i + 1}. {v['name']} · {v['price']} ₽", f"var_{i}")]
-        for i, v in enumerate(variants[start : start + VAR_PAGE], start)
+        [button(v["name"], f"var_{i}_{st.get('contest_id') or 'initial'}")]
+        for i, v in enumerate(variants[start : start + VAR_PAGE], start) if v["free"]
     ]
     if len(variants) > VAR_PAGE:
         if group:
@@ -360,33 +368,51 @@ def variant_kb(st, page=0, group=False):
 def stage_text(st):
     status = phase(st)
     if status == "ready":
-        return "Все чеки проверены. Номера подтверждены. Ждите розыгрыша на видео."
+        return "Все чеки проверены. Номера подтверждены. Ждите розыгрыша в прямом эфире!"
     if status == "review":
-        return "СТОП. Все номера закреплены. Чеки у администратора на проверке."
+        return "СТОП. Все номера закреплены. Ожидайте проверки чеков администратором."
     if not any(v["free"] for v in st["variants"]):
         return "Свободных номеров пока нет. Ждём чеки по оставшимся броням."
-    return "Выберите вариант кнопкой. Чек отправляйте только в личный чат с ботом."
+    hint = " Если номер есть в двух вариантах, сначала нажмите нужную кнопку." if len(st["variants"]) > 1 else ""
+    return f"Напишите свободный номер в чат.{hint} Чек — только в личку боту по кнопке под бронью."
 
 
-def status_text(st, limit=None):
+def availability(v):
+    if v["free"]:
+        return f"Свободные — {compact(v['free'])}"
+    if any(not row.get("check_received") for row in v["reserved"].values()):
+        return "Свободных нет. Ждём чеки по броням."
+    return "Все номера закреплены."
+
+
+def status_text(st, limit=None, for_admin=False):
     if not st["variants"]:
         return "Конкурс ещё не запущен."
-    header = f"{st['title']}\n{st['subtitle']}"
+    header = f"{st['title']}\n{st['subtitle']}".strip()
+    if len(st["variants"]) == 2:
+        header += "\nДва варианта участия"
     lines = [header]
     for i, v in enumerate(st["variants"], 1):
         prize = f" · {v['prizes']}" if v.get("prizes") else ""
         lines.append(
             f"{i}. {v['name']}\nНомера {v['from_n']}–{v['to_n']} · {v['price']} ₽ · "
-            f"бронь {v['minutes']} мин{prize}\nСвободные — {compact(v['free'])}"
+            f"бронь {HOLD_MINUTES} мин{prize}\n{availability(v)}"
         )
     footer = stage_text(st)
+    if for_admin and phase(st) == "collect":
+        footer = (f"Броней без чека — {len(orders(st, status='open'))}. "
+                  f"Чеков на проверку — {len(orders(st, status='pending'))}.")
     text = "\n\n".join(lines + [footer])
     if limit and len(text) > limit:
-        count = sum(len(v["free"]) for v in st["variants"])
-        details = (
-            f"Свободно номеров — {count}. Подробности и выбор в личке\nhttps://t.me/{BOT_USERNAME}?start=show"
-        )
-        text = "\n\n".join((clip(header, 400), details, footer))
+        # При длинном описании убираем его раньше списка номеров.
+        short = [st["title"]] + [
+            f"{v['name']} · {v['price']} ₽\n{availability(v)}" for v in st["variants"]
+        ]
+        text = "\n\n".join(short + [footer])
+        if len(text) > limit:
+            count = sum(len(v["free"]) for v in st["variants"])
+            details = f"Свободно номеров — {count}. Полный список\nhttps://t.me/{BOT_USERNAME}?start=show"
+            text = "\n\n".join((st["title"], details, footer))
     return text
 
 
@@ -461,7 +487,7 @@ def commands(pairs):
 
 PUBLIC = [("start", "Открыть конкурс"), ("status", "Свободные номера")]
 PERSONAL = PUBLIC + [("my", "Мои номера и чеки")]
-CONTROL = PERSONAL + [
+CONTROL = PUBLIC + [
     ("newcontest", "Настроить конкурс"),
     ("list", "Список участников"),
     ("checks", "Чеки на проверку"),
@@ -507,7 +533,8 @@ def select_variant(st, chat, uid, vi):
     if 0 <= vi < len(st["variants"]):
         st["selections"][selection_key(chat, uid)] = {
             "vi": vi,
-            "until": (now() + timedelta(hours=12)).isoformat(),
+            "single_use": True,
+            "until": (now() + timedelta(minutes=HOLD_MINUTES)).isoformat(),
         }
         return True
     return False
@@ -527,7 +554,7 @@ def pay_text(order):
     pay = order.variant["pay"]
     deadline = local(d["until"]).strftime("%d.%m в %H:%M:%S")
     return (
-        f"Бронь — {order.label}\nОплатите до {deadline} МСК.\n\n"
+        f"Бронь — {order.label}\nОплатите и отправьте чек до {deadline} МСК.\n\n"
         f"СБП — {pay['sbp_phone']}\nПолучатель — {pay['sbp_name']}\n"
         f"Комментарий — {pay['sbp_comment']}\n\n"
         "Пришлите сюда фото чека или PDF. Один чек на эту бронь."
@@ -554,6 +581,8 @@ async def show_orders(m, st, vi=None):
 
 async def show_status(m, st, page=0):
     if private(m):
+        if admin(m):
+            return await say(m, status_text(st, for_admin=True), ADMIN_KB)
         await say(m, status_text(st), variant_kb(st, page))
     elif is_linked(m, st):
         await m.answer(status_text(st, 3900), reply_markup=variant_kb(st, group=True))
@@ -574,8 +603,20 @@ async def start(message: Message, state: FSMContext):
             "Панель администратора. Для привязки группы отправь /setgroup в самой группе.",
             reply_markup=ADMIN_KB,
         )
-    else:
-        await m.answer("Мои номера и состояние чеков — /my. Свободные номера — /status.", reply_markup=REMOVE)
+        return
+    if payload == "orders":
+        return await show_orders(m, await store.run())
+    if payload.startswith("receipt_"):
+        oid = payload.removeprefix("receipt_")
+        mine = orders(await store.run(), m.from_user.id)
+        order = next((o for o in mine if o.id == oid), None)
+        if not order:
+            return await m.answer(
+                "Активной брони по этой ссылке у вас нет. Проверьте /my. "
+                "Если уже оплатили, не платите повторно, свяжитесь с администратором."
+            )
+        return await say(m, order_text(order), REMOVE)
+    await m.answer("Мои номера и состояние чеков — /my. Свободные номера — /status.", reply_markup=REMOVE)
     if payload.startswith("pay_"):
         match = re.fullmatch(r"pay_([0-9]{1,8})", payload)
         vi = int(match[1]) if match else -1
@@ -607,6 +648,8 @@ async def status(message: Message):
 
 @dp.message(F.text, Command("my"))
 async def my(message: Message):
+    if admin(message):
+        return await people(message)
     if private(message):
         await show_orders(message, await store.run())
     elif is_linked(message, await store.run()):
@@ -617,7 +660,7 @@ async def my(message: Message):
 async def page_variants(query: CallbackQuery):
     match = re.fullmatch(r"page_([0-9]{1,6})", query.data)
     st = await store.run()
-    if not own_callback(query) or not match or int(match[1]) * VAR_PAGE >= len(st["variants"]):
+    if admin_callback(query) or not own_callback(query) or not match or int(match[1]) * VAR_PAGE >= len(st["variants"]):
         await answer(query, "Откройте /status заново.")
         return
     await answer(query)
@@ -629,15 +672,21 @@ async def page_variants(query: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("var_"))
 async def variant(query: CallbackQuery):
+    if query.from_user.id in ADMIN_IDS:
+        return await answer(query, "Управление конкурсом — в личном чате с ботом.", True)
     m = query.message
-    match = re.fullmatch(r"var_([0-9]{1,8})", query.data)
+    match = re.fullmatch(r"var_([0-9]{1,8})_(initial|[a-f0-9]{20})", query.data)
     if not isinstance(m, Message) or not match:
         await answer(query, "Откройте /status заново.", True)
         return
     vi = int(match[1])
 
     def choose(st):
+        if match[2] != (st.get("contest_id") or "initial"):
+            return None
         if not (own_callback(query) or is_linked(m, st)):
+            return None
+        if not 0 <= vi < len(st["variants"]) or not st["variants"][vi]["free"]:
             return None
         if select_variant(st, m.chat.id, query.from_user.id, vi):
             return st["variants"][vi]
@@ -647,10 +696,10 @@ async def variant(query: CallbackQuery):
     if v is None:
         await answer(query, "Эта кнопка устарела. Откройте /status.", True)
         return
+    if m.chat.type in GROUPS:
+        return await answer(query, f"«{v['name']}». Теперь напишите номер в группу.", True)
     await answer(query, "Вариант выбран")
-    group = m.chat.type in GROUPS
-    kb = inline([[link("Открыть в личке", f"pay_{vi}")]]) if group else None
-    await say(m, clip(guidance(v, group), 3900) if group else guidance(v), kb)
+    await say(m, guidance(v))
 
 
 def parse_numbers(text):
@@ -662,41 +711,40 @@ def parse_numbers(text):
 
 def reserve(st, m, numbers):
     uid = m.from_user.id
+    if uid in ADMIN_IDS:
+        return None, ""
     if not private(m) and not is_linked(m, st):
         return None, ""
-    choice = st["selections"].get(selection_key(m.chat.id, uid))
-    if not private(m):
-        explicit = re.match(r"^(беру|№)", m.text.strip(), re.I)
-        reply = m.reply_to_message
-        if not (choice or explicit or (reply and reply.from_user and reply.from_user.id == m.bot.id)):
-            return None, ""
     if not st["variants"]:
-        return None, "Конкурс ещё не запущен."
+        return None, "Конкурс ещё не запущен." if private(m) else ""
     if len(numbers) > 100:
         return None, "Укажите не более 100 номеров за один раз."
-    if choice:
+    possible = [
+        i for i, v in enumerate(st["variants"]) if all(v["from_n"] <= n <= v["to_n"] for n in numbers)
+    ]
+    if not possible:
+        return None, "Номера должны относиться к одному варианту. Проверьте /status."
+    # Не угадываем вариант по наличию: № 17 из другого варианта может стоить иначе.
+    choice = st["selections"].get(selection_key(m.chat.id, uid))
+    if choice and choice.get("single_use"):
         vi = choice["vi"]
-        if not 0 <= vi < len(st["variants"]):
-            return None, "Выберите вариант заново через /status."
-    else:
-        possible = [
-            i for i, v in enumerate(st["variants"]) if all(v["from_n"] <= n <= v["to_n"] for n in numbers)
-        ]
-        if len(possible) > 1:
-            return None, "Номера есть в нескольких вариантах. Выберите нужный кнопкой."
-        if not possible:
-            return None, "Номера должны относиться к одному варианту. Проверьте /status."
+        if vi not in possible:
+            st["selections"].pop(selection_key(m.chat.id, uid), None)
+            return None, "Номер вне выбранного диапазона. Выбор сброшен. Проверьте /status и повторите."
+    elif len(possible) == 1:
         vi = possible[0]
+    else:
+        if not any(st["variants"][i]["free"] for i in possible):
+            return None, "В этих вариантах нет свободных номеров."
+        return None, "Номер есть в нескольких вариантах. Выберите вариант кнопкой и повторите номер."
     v = st["variants"][vi]
     if not v["pay"].get("sbp_phone") or not v["pay"].get("sbp_name"):
         return None, "Реквизиты пока не настроены. Обратитесь к администратору."
-    outside = [n for n in numbers if n < v["from_n"] or n > v["to_n"]]
-    if outside:
-        return None, f"В «{v['name']}» нет номеров {nums(outside)}. Бронь не создана. Проверьте /status."
     free = set(v["free"])
     taken = [n for n in numbers if n not in free]
     chosen = sorted(n for n in numbers if n in free)
     if not chosen:
+        st["selections"].pop(selection_key(m.chat.id, uid), None)
         return None, (
             f"В «{v['name']}» уже заняты номера {nums(taken)}. "
             "Свободные — /status. Свои брони смотрите в личке через /my."
@@ -705,9 +753,10 @@ def reserve(st, m, numbers):
         "user_id": uid,
         "username": " ".join(m.from_user.full_name.split()) or str(uid),
         "order_id": new_id(),
-        "until": (now() + timedelta(minutes=v["minutes"])).isoformat(),
+        "until": (now() + timedelta(minutes=HOLD_MINUTES)).isoformat(),
         "check_received": False,
     }
+    st["selections"].pop(selection_key(m.chat.id, uid), None)
     for n in chosen:
         v["reserved"][str(n)] = data.copy()
     v["free"] = sorted(free.difference(chosen))
@@ -737,7 +786,7 @@ async def book(m):
     if not numbers:
         if private(m):
             await m.answer(
-                "Нажмите /status, выберите вариант и отправьте номер, например 3 или 1 4. Ваши номера — /my."
+                "Свободные номера — /status. Напишите номер, например 3 или 1 4. Ваши номера — /my."
             )
         return
     result, note = await store.run(lambda st: reserve(st, m, numbers))
@@ -749,12 +798,13 @@ async def book(m):
     if private(m):
         await say(m, (note + "\n\n" if note else "") + pay_text(result))
     else:
-        kb = inline([[link("Перейти к оплате", f"pay_{result.vi}")]])
+        kb = inline([[link("Оплатить и отправить чек", f"receipt_{result.id}")]])
+        deadline = local(result.first["until"]).strftime("%H:%M:%S")
         text = (
             f"«{result.variant['name']}» · № {nums(result.numbers)} в брони "
-            f"на {result.variant['minutes']} мин. Для оплаты откройте личный чат."
+            f"до {deadline} МСК ({HOLD_MINUTES} мин). Чек — только в личку боту по кнопке."
         )
-        await m.answer(text + ("\n" + note if note else ""), reply_markup=kb)
+        await m.reply(text + ("\n" + note if note else ""), reply_markup=kb, allow_sending_without_reply=True)
 
 
 # Чек закрепляет бронь вплоть до решения администратора.
@@ -830,9 +880,12 @@ async def receipt_saved(m, order):
 
 
 async def check_file(m):
+    if admin(m):
+        return await m.answer("Для проверки открой раздел «Чеки».", reply_markup=ADMIN_KB)
     if not private(m):
         if is_linked(m, await store.run()):
-            await m.answer("Чек отправляйте только в личный чат с ботом.")
+            await m.reply("Файл из группы не принят. Если это чек, удалите его и пришлите боту в личку.",
+                          reply_markup=inline([[link("Мои брони и чеки", "orders")]]))
         return
     if m.photo:
         media, kind = m.photo[-1], "photo"
@@ -1141,13 +1194,12 @@ QUESTIONS = {
     "sbp_phone": "Телефон для перевода по СБП?",
     "sbp_name": "Имя получателя?",
     "sbp_comment": "Комментарий к переводу? Можно написать «нет».",
-    "name": "Название варианта?",
+    "name": "Название варианта для кнопки?",
     "from_n": "С какого номера начинается диапазон?",
     "to_n": "До какого номера включительно?",
     "price": "Цена одного номера в рублях?",
-    "minutes": "Сколько минут даётся на оплату?",
     "prizes": "Текст про призы или «нет»?",
-    "more": "Добавить ещё вариант? Напиши «да» или «нет».",
+    "more": "Добавить второй вариант? Напиши «да» или «нет».",
 }
 LIMITS = {
     "title": 140,
@@ -1158,7 +1210,7 @@ LIMITS = {
     "name": 48,
     "prizes": 350,
 }
-NUMERIC = {"from_n", "to_n", "price", "minutes"}
+NUMERIC = {"from_n", "to_n", "price"}
 
 
 @dp.message(F.text, Command("cancel"))
@@ -1174,17 +1226,37 @@ async def cancel(message: Message, state: FSMContext):
 async def setup(message: Message, state: FSMContext):
     if not admin(message):
         return await deny(message)
+    st = await store.run()
+    if not can_replace(st):
+        return await message.answer(
+            "Есть активные брони или не завершён текущий конкурс. Сначала заверши его и проверь чеки."
+        )
     await state.clear()
-    await state.set_data({"step": "title", "variants": []})
+    await state.set_data({"step": "title", "variants": [], "base": st.get("contest_id")})
     await state.set_state(Setup.entering)
     await message.answer(
-        "Существующие варианты и номера сохранятся. Выход — /cancel.\n" + QUESTIONS["title"],
+        "Новый конкурс заменит текущий после подтверждения. Можно задать один или два варианта. "
+        "Бронь на 10 минут. Отмена — /cancel.\n" + QUESTIONS["title"],
         reply_markup=REMOVE,
     )
 
 
-def add_variants(st, d):
-    # Старые варианты сохраняют прежние реквизиты даже при изменении новых.
+def can_replace(st):
+    return not any(v["reserved"] or v["sold"] for v in st["variants"]) or phase(st) == "ready"
+
+
+def start_contest(st, d):
+    # Проверяем ещё раз под замком: при настройке могли появиться новые брони.
+    if d["base"] != st.get("contest_id") or not can_replace(st):
+        return 0
+    if st["variants"]:
+        st.setdefault("past_contests", []).append({
+            "title": st["title"], "subtitle": st["subtitle"], "variants": st["variants"],
+            "contest_id": st.get("contest_id"), "closed_at": now().isoformat(),
+            "rejected": st.get("rejected", []),
+        })
+    st.update(contest_id=new_id(), variants=[], selections={}, uploads={}, rejected=[],
+              last_notice="", admin_notice="")
     st.update({k: d[k] for k in ("title", "subtitle", *PAY_FIELDS)})
     for item in d["variants"]:
         st["variants"].append(
@@ -1198,6 +1270,23 @@ def add_variants(st, d):
         )
     st["sold_out_sent"] = False
     return len(st["variants"])
+
+
+async def preview_contest(message, state, d):
+    summary = [
+        d["title"],
+        d["subtitle"],
+        f"СБП — {d['sbp_phone']} · {d['sbp_name']}",
+        f"Комментарий — {d['sbp_comment']}",
+    ]
+    for v in d["variants"]:
+        summary.append(
+            f"«{v['name']}» · {v['from_n']}–{v['to_n']} · {v['price']} ₽ · "
+            f"{v['minutes']} мин · {v['prizes'] or 'без описания призов'}"
+        )
+    summary.append("Заменить текущий конкурс новым и обновить список в группе? Да / нет.")
+    await state.update_data(step="confirm")
+    return await say(message, "\n".join(summary))
 
 
 @dp.message(StateFilter(Setup.entering))
@@ -1215,8 +1304,10 @@ async def configure(message: Message, state: FSMContext):
     if step == "confirm":
         if s.lower() == "нет":
             return await cancel(message, state)
-        total = await store.run(lambda st: add_variants(st, d))
+        total = await store.run(lambda st: start_contest(st, d))
         await state.clear()
+        if not total:
+            return await message.answer("Конкурс изменился или заняты номера. Настройки не изменены.", reply_markup=ADMIN_KB)
         await message.answer(
             f"Настройки сохранены. Вариантов в конкурсе — {total}. Открыть список — /status.",
             reply_markup=ADMIN_KB,
@@ -1226,31 +1317,18 @@ async def configure(message: Message, state: FSMContext):
         if s.lower() == "да":
             await state.update_data(step="name")
             return await message.answer(QUESTIONS["name"])
-        summary = [
-            d["title"],
-            d["subtitle"],
-            f"СБП — {d['sbp_phone']} · {d['sbp_name']}",
-            f"Комментарий — {d['sbp_comment']}",
-        ]
-        for v in d["variants"]:
-            summary.append(
-                f"«{v['name']}» · {v['from_n']}–{v['to_n']} · {v['price']} ₽ · "
-                f"{v['minutes']} мин · {v['prizes'] or 'без описания призов'}"
-            )
-        summary.append("Обновить общий заголовок и добавить эти варианты к существующим? Да / нет.")
-        await state.update_data(step="confirm")
-        return await say(message, "\n".join(summary))
+        return await preview_contest(message, state, d)
     if step in NUMERIC:
         if not re.fullmatch(r"[0-9]{1,9}", s):
             return await message.answer("Введи целое неотрицательное число, до 9 цифр.")
         value = int(s)
-        if step in ("minutes", "price") and not value:
+        if step == "price" and not value:
             return await message.answer("Значение должно быть больше нуля.")
-        if step == "minutes" and value > 525600:
-            return await message.answer("Укажи срок не больше года в минутах.")
         if step == "to_n" and not (d["from_n"] <= value < d["from_n"] + 10000):
             return await message.answer("Конец диапазона должен быть не меньше начала. До 10 000 номеров.")
     else:
+        if step == "name" and any(v["name"].casefold() == s.casefold() for v in d["variants"]):
+            return await message.answer("Укажи другое название для второй кнопки.")
         if len(s) > LIMITS[step]:
             return await message.answer(f"Сократи ответ до {LIMITS[step]} символов.")
         if step == "sbp_phone" and not re.fullmatch(r"\+?[0-9]{10,15}", re.sub(r"[()\s-]", "", s)):
@@ -1258,8 +1336,13 @@ async def configure(message: Message, state: FSMContext):
         value = "" if step in ("prizes", "subtitle") and s.lower() == "нет" else s
     d[step] = value
     if step == "prizes":
+        d["minutes"] = HOLD_MINUTES
         fields = ("name", "from_n", "to_n", "price", "minutes", "prizes")
         d["variants"] = d["variants"] + [{k: d[k] for k in fields}]
+        if len(d["variants"]) == 2:
+            d["step"] = "more"
+            await state.set_data(d)
+            return await preview_contest(message, state, d)
     steps = list(QUESTIONS)
     d["step"] = steps[steps.index(step) + 1]
     await state.set_data(d)
@@ -1278,6 +1361,22 @@ def set_post(st, chat, mid, photo):
     st.update(group_id=chat, status_message_id=mid, status_is_photo=photo)
 
 
+async def pin_status(bot, chat, mid, old_id=None):
+    """Сначала закрепляем новую версию. Другие закрепы группы не трогаем."""
+    pinned = await optional(
+        bot.pin_chat_message(chat_id=chat, message_id=mid, disable_notification=True),
+        "Не удалось закрепить статус",
+    )
+    if not pinned:
+        return "Не удалось закрепить сообщение. Проверь право бота «Закрепление сообщений» и повтори /setgroup."
+    if old_id and old_id != mid:
+        await optional(
+            bot.unpin_chat_message(chat_id=chat, message_id=old_id),
+            "Не удалось открепить прошлый статус",
+        )
+    return "Список свободных номеров закреплён. Он обновляется автоматически."
+
+
 @dp.message(F.text, Command("setgroup"))
 async def set_group(message: Message):
     if admin(message):
@@ -1286,11 +1385,21 @@ async def set_group(message: Message):
         return await deny(message)
     async with publish_lock:
         st = await store.run()
+        chat = message.chat.id
+        mid = st["status_message_id"] if is_linked(message, st) else None
+        if mid:
+            try:
+                await message.bot.pin_chat_message(chat_id=chat, message_id=mid, disable_notification=True)
+            except TelegramBadRequest as exc:
+                if "message to pin not found" not in exc.message.lower() and "message not found" not in exc.message.lower():
+                    return await message.answer("Проверь право бота закреплять сообщения и повтори /setgroup.")
+            else:
+                store.changed.set()
+                return await message.answer("Группа уже подключена. Закреп обновляется автоматически.")
         sent = await message.answer(status_text(st, 3900), reply_markup=variant_kb(st, group=True))
-        await store.run(lambda s: set_post(s, message.chat.id, sent.message_id, False))
-    await message.answer(
-        "Группа привязана. Для обложки пришли фото с подписью /cover в ответ на сообщение бота."
-    )
+        await store.run(lambda s: set_post(s, chat, sent.message_id, False))
+        result = await pin_status(message.bot, chat, sent.message_id)
+    await message.answer(result)
 
 
 @dp.message(F.photo, Command("cover"))
@@ -1307,8 +1416,9 @@ async def cover(message: Message):
             caption=status_text(st, 980),
             reply_markup=variant_kb(st, group=True),
         )
+        result = await pin_status(message.bot, message.chat.id, sent.message_id, st["status_message_id"])
         await store.run(lambda s: set_post(s, message.chat.id, sent.message_id, True))
-    await message.answer("Обложка установлена. Буду обновлять подпись к ней.")
+    await message.answer(result)
 
 
 @dp.message(F.photo | F.document)
@@ -1326,9 +1436,8 @@ async def greet(message: Message):
         return
     if any(not u.is_bot for u in message.new_chat_members):
         await message.answer(
-            "Добро пожаловать в «Угадай число»! Свободные номера — /status. "
-            "Отправляйте чеки только в личный чат с ботом.",
-            reply_markup=inline([[link("Открыть конкурс", "show")]]),
+            "Свободные номера — в закрепе. Напишите номер в группу. "
+            "Для оплаты и отправки чека нажмите кнопку под ответом бота."
         )
 
 
@@ -1336,6 +1445,8 @@ async def greet(message: Message):
 async def text_handler(message: Message):
     if message.sender_chat or not message.from_user or message.from_user.is_bot:
         return
+    if admin(message):
+        return await message.answer("Выбери действие в панели администратора.", reply_markup=ADMIN_KB)
     if message.text.startswith("/"):
         if private(message):
             await message.answer("Команда не найдена. Откройте меню через /start.")
@@ -1345,6 +1456,8 @@ async def text_handler(message: Message):
 
 @dp.message()
 async def unsupported(message: Message):
+    if admin(message):
+        return await message.answer("Выбери действие в панели администратора.", reply_markup=ADMIN_KB)
     if private(message):
         await message.answer("Откройте /status, пришлите номер текстом, а чек — фото или PDF.")
 
@@ -1418,7 +1531,7 @@ async def publish(bot, previous=None):
                 extra = (
                     "\nОткрой «Чеки» или /checks. Сверь переводы перед подтверждением."
                     if stage == "review"
-                    else "\nМожно проводить розыгрыш на видео."
+                    else "\nМожно проводить розыгрыш в прямом эфире."
                 )
                 for uid in ADMIN_IDS:
                     await optional(
@@ -1436,7 +1549,9 @@ async def status_worker(bot):
     while True:
         try:
             try:
-                await asyncio.wait_for(store.changed.wait(), timeout=15)
+                expiry = store.next_expiry
+                delay = max(0.05, min(15, (expiry - now()).total_seconds())) if expiry else 15
+                await asyncio.wait_for(store.changed.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 await store.run()  # истёкшие брони, даже если никто не пишет
                 if not store.changed.is_set():
