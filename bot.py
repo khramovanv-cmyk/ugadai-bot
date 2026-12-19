@@ -1295,99 +1295,13 @@ def add_variants(st, d):
     return len(st["variants"])
 
 
-@dp.message(StateFilter(Setup.entering))
-async def configure(message: Message, state: FSMContext):
-    if not admin(message):
-        await state.clear()
-        return await deny(message)
-    d = await state.get_data()
-    step = d["step"]
-    s = (message.text or "").strip()
-    if not s or s.startswith("/"):
-        return await message.answer("Жду текстовый ответ. Отменить настройку — /cancel.")
-    if step == "more" and s.lower() not in ("да", "нет"):
-        return await message.answer("Напиши «да» или «нет».")
-    if step == "confirm":
-        if s.lower() == "нет":
-            return await cancel(message, state)
-        overwrite = d["existing"] and s.lower() == "заменить"
-        if not overwrite and s.lower() != "да":
-            return await message.answer("Напиши «да» для сохранения или «нет» для отмены.")
-
-        def save(st):
-            if d["base"] != st.get("contest_id"):
-                return 0
-            return add_variants(st, d) if d["existing"] and not overwrite else start_contest(st, d)
-
-        total = await store.run(save)
-        await state.clear()
-        if not total:
-            return await message.answer(
-                "Конкурс изменился или в нём остались участники. Настройки не изменены.", reply_markup=ADMIN_KB
-            )
-        await message.answer(
-            f"Настройки сохранены. Вариантов в конкурсе — {total}. Открыть список — /status.",
-            reply_markup=ADMIN_KB,
-        )
-        return
-    if step == "more":
-        if s.lower() == "да":
-            await state.update_data(step="name")
-            return await message.answer(QUESTIONS["name"])
-        summary = [
-            d["title"],
-            d["subtitle"],
-            f"СБП — {d['sbp_phone']} · {d['sbp_name']}",
-            f"Комментарий — {d['sbp_comment']}",
-        ]
-        for v in d["variants"]:
-            summary.append(
-                f"«{v['name']}» · {v['from_n']}–{v['to_n']} · {v['price']} ₽ · "
-                f"{v['minutes']} мин · {v['prizes'] or 'без описания призов'}"
-            )
-        if d["existing"]:
-            summary.append("Добавить варианты к текущему конкурсу и обновить заголовок? Да / нет.")
-            if can_replace(await store.run()):
-                summary.append("Чтобы отправить текущий конкурс в архив и начать новый, напиши «заменить».")
-        else:
-            summary.append("Запустить конкурс? Да / нет.")
-        await state.update_data(step="confirm")
-        return await say(message, "\n".join(summary))
-    if step in NUMERIC:
-        if not re.fullmatch(r"[0-9]{1,9}", s):
-            return await message.answer("Введи целое неотрицательное число, до 9 цифр.")
-        value = int(s)
-        if step in ("minutes", "price") and not value:
-            return await message.answer("Значение должно быть больше нуля.")
-        if step == "minutes" and value > 525600:
-            return await message.answer("Укажи срок не больше года в минутах.")
-        if step == "to_n" and not (d["from_n"] <= value < d["from_n"] + 10000):
-            return await message.answer("Конец диапазона должен быть не меньше начала. До 10 000 номеров.")
-    else:
-        if step == "name" and any(v["name"].casefold() == s.casefold() for v in d["variants"]):
-            return await message.answer("Выбери другое название для кнопки.")
-        if len(s) > LIMITS[step]:
-            return await message.answer(f"Сократи ответ до {LIMITS[step]} символов.")
-        if step == "sbp_phone" and not re.fullmatch(r"\+?[0-9]{10,15}", re.sub(r"[()\s-]", "", s)):
-            return await message.answer("Введи телефон для СБП с кодом страны.")
-        value = "" if step in ("prizes", "subtitle") and s.lower() == "нет" else s
-    d[step] = value
-    if step == "prizes":
-        fields = ("name", "from_n", "to_n", "price", "minutes", "prizes")
-        d["variants"] = d["variants"] + [{k: d[k] for k in fields}]
-    steps = list(QUESTIONS)
-    d["step"] = steps[steps.index(step) + 1]
-    await state.set_data(d)
-    await message.answer(QUESTIONS[d["step"]])
-
-
 class Gift(StatesGroup):
     entering = State()
 
 
 def gift_name(text):
     name = " ".join(text.split())
-    if not name or len(name) > 100 or name.startswith("/") or not any(c.isalpha() for c in name):
+    if not name or len(name) > 100 or name.startswith("/") or name.isdecimal():
         raise ValueError("Впиши имя или @ник победителя, до 100 символов.")
     return name
 
@@ -1602,6 +1516,92 @@ async def gift_click(query: CallbackQuery, state: FSMContext):
     await m.answer("Выбери действие в последнем сообщении или выйди через /cancel.")
 
 
+@dp.message(StateFilter(Setup.entering))
+async def configure(message: Message, state: FSMContext):
+    if not admin(message):
+        await state.clear()
+        return await deny(message)
+    d = await state.get_data()
+    step = d["step"]
+    s = (message.text or "").strip()
+    if not s or s.startswith("/"):
+        return await message.answer("Жду текстовый ответ. Отменить настройку — /cancel.")
+    if step == "more" and s.lower() not in ("да", "нет"):
+        return await message.answer("Напиши «да» или «нет».")
+    if step == "confirm":
+        if s.lower() == "нет":
+            return await cancel(message, state)
+        overwrite = d["existing"] and s.lower() == "заменить"
+        if not overwrite and s.lower() != "да":
+            return await message.answer("Напиши «да» для сохранения или «нет» для отмены.")
+
+        def save(st):
+            if d["base"] != st.get("contest_id"):
+                return 0
+            return add_variants(st, d) if d["existing"] and not overwrite else start_contest(st, d)
+
+        total = await store.run(save)
+        await state.clear()
+        if not total:
+            return await message.answer(
+                "Конкурс изменился или в нём остались участники. Настройки не изменены.", reply_markup=ADMIN_KB
+            )
+        await message.answer(
+            f"Настройки сохранены. Вариантов в конкурсе — {total}. Открыть список — /status.",
+            reply_markup=ADMIN_KB,
+        )
+        return
+    if step == "more":
+        if s.lower() == "да":
+            await state.update_data(step="name")
+            return await message.answer(QUESTIONS["name"])
+        summary = [
+            d["title"],
+            d["subtitle"],
+            f"СБП — {d['sbp_phone']} · {d['sbp_name']}",
+            f"Комментарий — {d['sbp_comment']}",
+        ]
+        for v in d["variants"]:
+            summary.append(
+                f"«{v['name']}» · {v['from_n']}–{v['to_n']} · {v['price']} ₽ · "
+                f"{v['minutes']} мин · {v['prizes'] or 'без описания призов'}"
+            )
+        if d["existing"]:
+            summary.append("Добавить варианты к текущему конкурсу и обновить заголовок? Да / нет.")
+            if can_replace(await store.run()):
+                summary.append("Чтобы отправить текущий конкурс в архив и начать новый, напиши «заменить».")
+        else:
+            summary.append("Запустить конкурс? Да / нет.")
+        await state.update_data(step="confirm")
+        return await say(message, "\n".join(summary))
+    if step in NUMERIC:
+        if not re.fullmatch(r"[0-9]{1,9}", s):
+            return await message.answer("Введи целое неотрицательное число, до 9 цифр.")
+        value = int(s)
+        if step in ("minutes", "price") and not value:
+            return await message.answer("Значение должно быть больше нуля.")
+        if step == "minutes" and value > 525600:
+            return await message.answer("Укажи срок не больше года в минутах.")
+        if step == "to_n" and not (d["from_n"] <= value < d["from_n"] + 10000):
+            return await message.answer("Конец диапазона должен быть не меньше начала. До 10 000 номеров.")
+    else:
+        if step == "name" and any(v["name"].casefold() == s.casefold() for v in d["variants"]):
+            return await message.answer("Выбери другое название для кнопки.")
+        if len(s) > LIMITS[step]:
+            return await message.answer(f"Сократи ответ до {LIMITS[step]} символов.")
+        if step == "sbp_phone" and not re.fullmatch(r"\+?[0-9]{10,15}", re.sub(r"[()\s-]", "", s)):
+            return await message.answer("Введи телефон для СБП с кодом страны.")
+        value = "" if step in ("prizes", "subtitle") and s.lower() == "нет" else s
+    d[step] = value
+    if step == "prizes":
+        fields = ("name", "from_n", "to_n", "price", "minutes", "prizes")
+        d["variants"] = d["variants"] + [{k: d[k] for k in fields}]
+    steps = list(QUESTIONS)
+    d["step"] = steps[steps.index(step) + 1]
+    await state.set_data(d)
+    await message.answer(QUESTIONS[d["step"]])
+
+
 # Привязка и публикация статуса отделены от замка данных.
 publish_lock = asyncio.Lock()
 
@@ -1612,6 +1612,22 @@ def group_admin(m):
 
 def set_post(st, chat, mid, photo):
     st.update(group_id=chat, status_message_id=mid, status_is_photo=photo)
+
+
+async def pin_status(bot, chat, mid, old_id=None):
+    """Сначала закрепляем новую версию. Другие закрепы группы не трогаем."""
+    pinned = await optional(
+        bot.pin_chat_message(chat_id=chat, message_id=mid, disable_notification=True),
+        "Не удалось закрепить статус",
+    )
+    if not pinned:
+        return "Не удалось закрепить сообщение. Проверь право бота «Закрепление сообщений» и повтори /setgroup."
+    if old_id and old_id != mid:
+        await optional(
+            bot.unpin_chat_message(chat_id=chat, message_id=old_id),
+            "Не удалось открепить прошлый статус",
+        )
+    return "Список свободных номеров закреплён. Он обновляется автоматически."
 
 
 @dp.message(F.text, Command("setgroup"))
