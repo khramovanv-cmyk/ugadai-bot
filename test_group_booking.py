@@ -179,5 +179,216 @@ class Booking(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(call.kwargs["reply_markup"], b.ADMIN_KB)
 
 
+class PrizeTickets(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store = b.Store(folder.name)
+        env = patch.multiple(b, ADMIN_IDS=frozenset({101}), BOT_USERNAME="example_bot",
+                             store=self.store, publish_lock=asyncio.Lock())
+        env.start()
+        self.addCleanup(env.stop)
+
+    def draft(self, st, text="17 Winner", vi=None):
+        return dict(base=st.get("contest_id"), rows=b.parse_gifts(text), vi=vi)
+
+    def test_batch_is_atomic_and_checks_variant(self):
+        st = contest((16, 17), (17, 18))
+        self.assertFalse(b.issue_gifts(st, self.draft(st), 101)[0])
+        self.assertFalse(b.issue_gifts(st, self.draft(st, "16 One, 16 Two"), 101)[0])
+        self.assertFalse(b.issue_gifts(st, self.draft(st, "16 One\n19 Two"), 101)[0])
+        self.assertFalse(b.issue_gifts(st, self.draft(st, "18 Two", 0), 101)[0])
+        self.assertFalse(b.orders(st))
+        self.assertTrue(b.issue_gifts(st, self.draft(st, vi=1), 101)[0])
+        self.assertFalse(b.issue_gifts(st, self.draft(st, vi=1), 101)[0])
+        self.assertFalse(b.issue_gifts(st, self.draft(st), 101)[0])
+        self.assertEqual(st["variants"][0]["free"], [16, 17])
+        self.assertTrue(b.issue_gifts(st, self.draft(st, "16 One\n18 @someone"), 101)[0])
+        self.assertEqual(len(b.orders(st, status="gift")), 3)
+        self.assertEqual(st["variants"][1]["sold"]["17"]["verified_by"], 101)
+        self.assertEqual(st["variants"][0]["free"], [17])
+
+    def test_no_payment_or_expiry_and_manual_review(self):
+        st = contest((16, 17))
+        b.reserve(st, message(), [16])
+        self.assertTrue(b.issue_gifts(st, self.draft(st), 101)[0])
+        gift, = b.orders(st, status="gift")
+        self.assertEqual(gift.amount, 0)
+        self.assertNotIn("paid_at", gift.first)
+        self.assertNotIn("check_file_id", gift.first)
+        self.assertEqual(b.phase(st), "collect")
+        self.assertFalse(b.orders(st, status="verified"))
+        b.receive(st, 31, receipt())
+        b.expire(st, b.now() + timedelta(days=2))
+        self.assertEqual(b.phase(st), "review")
+        self.assertIn("СТОП", b.status_text(st))
+        self.assertNotIn("Winner", b.status_text(st))
+        self.assertFalse(b.decide(st, "reject", gift.id, 101))
+        pending = b.orders(st, status="pending")
+        self.assertEqual([o.numbers for o in pending], [[16]])
+        self.assertEqual(len(b.decide(st, "approveall", b.snapshot(pending), 101)), 1)
+        self.assertEqual(b.phase(st), "ready")
+        self.assertEqual(len(b.orders(st, status="verified")), 1)
+        self.assertEqual(len(b.orders(st, status="gift")), 1)
+
+    def test_occupied_and_stale(self):
+        st = contest((16, 17))
+        draft = self.draft(st, "16 First, 17 Second")
+        self.assertFalse(b.issue_gifts(st, draft, 31)[0])
+        order, _ = b.reserve(st, message(), [17])
+        for stage in ("open", "pending", "verified"):
+            if stage == "pending":
+                b.receive(st, 31, receipt())
+            if stage == "verified":
+                b.decide(st, "ok", order.id, 101)
+            self.assertFalse(b.issue_gifts(st, draft, 101)[0])
+            self.assertEqual(st["variants"][0]["free"], [16])
+            self.assertEqual(b.orders(st, 31)[0].status, stage)
+        fresh = contest((16, 17))
+        self.assertFalse(b.issue_gifts(fresh, draft, 101)[0])
+        self.assertEqual(fresh["variants"][0]["free"], [16, 17])
+
+    async def test_gift_vs_buyer_one_owner(self):
+        st = contest()
+        await self.store.run(lambda data: data.update(st))
+        gift, buyer = await asyncio.gather(
+            self.store.run(lambda data: b.issue_gifts(data, self.draft(st), 101)),
+            self.store.run(lambda data: b.reserve(data, message(), [17])),
+        )
+        self.assertEqual(int(gift[0]) + int(buyer[0] is not None), 1)
+        saved = await b.Store(self.store.path.parent).run()
+        self.assertEqual(len(b.orders(saved)), 1)
+        self.assertFalse(saved["variants"][0]["free"])
+
+    async def test_names_only_in_admin_list_and_pin_updated(self):
+        st = contest((16, 18))
+        await self.store.run(lambda data: data.update(st))
+        bot = AsyncMock()
+        previous = await b.publish(bot)
+        self.store.changed.clear()
+        await self.store.run(lambda data: b.issue_gifts(data, self.draft(st), 101))
+        self.assertTrue(self.store.changed.is_set())
+        await b.publish(bot, previous)
+        edit = bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["message_id"], 21)
+        self.assertIn("Свободные — 16, 18", edit["text"])
+        self.assertNotIn("Winner", edit["text"])
+        admin = message(101, "Список", False)
+        await b.people(admin)
+        listing = admin.answer.await_args.args[0]
+        self.assertIn("№ 17 · Winner · 🎁", listing)
+        self.assertNotIn("ID 0", listing)
+        for history in (False, True):
+            await b.show_checks(admin, history)
+            self.assertNotIn("Winner", admin.answer.await_args.args[0])
+        self.assertFalse(admin.bot.send_document.called)
+        self.assertFalse(admin.bot.send_photo.called)
+
+    async def test_gift_is_private(self):
+        self.assertIn(b.GIFT_BUTTON, [k.text for row in b.ADMIN_KB.keyboard for k in row])
+        self.assertIn("gift", dict(b.CONTROL))
+        self.assertNotIn("gift", dict(b.PERSONAL))
+        await self.store.run(lambda data: data.update(contest()))
+        for uid, group in [(31, False), (101, True), (31, True)]:
+            m = message(uid, "/gift 17 Winner", group)
+            state = AsyncMock()
+            await b.gift(m, state)
+            q = SimpleNamespace(message=m, from_user=m.from_user, data="gift:" + "a"*20 + ":ok",
+                                answer=AsyncMock())
+            await b.gift_click(q, state)
+            state.set_data.assert_not_called()
+            state.get_data.assert_not_called()
+            q.answer.assert_awaited_once()
+        self.assertFalse(b.orders(await self.store.run()))
+
+    async def test_real_dispatcher_button_to_confirm(self):
+        # Use actual aiogram filters, per-user state and Telegram update types, with no network.
+        from aiogram.types import Update, User, Chat
+        from aiogram.methods import SendMessage
+
+        bot = b.Bot("12345:offline", session=AsyncMock())
+        chat = Chat(id=101, type="private")
+        admin = User(id=101, first_name="Admin", is_bot=False)
+        robot = User(id=bot.id, first_name="Bot", is_bot=True)
+        sent = 0
+
+        async def send(value, click=False):
+            nonlocal sent
+            sent += 1
+            msg = b.Message(chat=chat, message_id=sent, date=b.now(), text="prompt" if click else value,
+                            from_user=robot if click else admin)
+            if click:
+                query = b.CallbackQuery(id=str(sent), from_user=admin, chat_instance="local",
+                                        data=value, message=msg)
+                update = Update(update_id=sent, callback_query=query)
+            else:
+                update = Update(update_id=sent, message=msg)
+            bot.session.reset_mock()
+            await b.dp.feed_update(bot, update)
+            replies = [c.args[1] for c in bot.session.await_args_list if isinstance(c.args[1], SendMessage)]
+            return replies[-1] if replies else None
+
+        def pick(reply, label):
+            return next(btn.callback_data for row in reply.reply_markup.inline_keyboard
+                        for btn in row if btn.text.startswith(label))
+
+        await self.store.run(lambda data: data.update(contest((1, 20), (1, 20))))
+        variants = await send("🎁 Выдать билет")
+        ask = await send(pick(variants, "2."), True)
+        self.assertIn("имя", ask.text)
+        numbers = await send("Победитель @test")
+        page = await send(pick(numbers, "Дальше"), True)
+        preview = await send(pick(page, "17"), True)
+        self.assertIn("Вариант 2", preview.text)
+        self.assertIn("Победитель @test", preview.text)
+        self.assertFalse(b.orders(await self.store.run()))
+        ok = pick(preview, "✅")
+        success = await send(ok, True)
+        self.assertIn("Закреплено без оплаты", success.text)
+        self.assertIsNone(await send(ok, True))
+        st = await self.store.run()
+        self.assertEqual(len(b.orders(st)), 1)
+        self.assertIn(17, st["variants"][0]["free"])
+        self.assertNotIn(17, st["variants"][1]["free"])
+        self.assertIn("Победитель @test", (await send("Список")).text)
+        self.assertIn("нескольких", (await send("/gift 10 Person")).text)
+
+        await self.store.run(lambda data: data.update(contest((1, 2))))
+        command = await send("/gift 1 One\n2 Two")
+        self.assertIn("One", command.text)
+        self.assertIn("Two", command.text)
+        await send(pick(command, "Отмена"), True)
+        self.assertFalse(b.orders(await self.store.run()))
+        await send("/gift")
+        await send("Someone")
+        preview = await send("2")
+        await self.store.run(lambda data: b.reserve(data, message(), [2]))
+        result = await send(pick(preview, "✅"), True)
+        self.assertIn("уже занят", result.text)
+        self.assertFalse(b.orders(await self.store.run(), status="gift"))
+        await send("/gift")
+        self.assertIn("отменена", (await send("/cancel")).text)
+
+    async def test_gift_only_and_archive(self):
+        st = contest()
+        self.assertTrue(b.issue_gifts(st, self.draft(st), 101)[0])
+        b.expire(st, b.now() + timedelta(days=30))
+        self.assertIsNone(b.reserve(st, message(), [17])[0])
+        self.assertIn("прямом эфире", b.status_text(st))
+        self.assertNotIn("чеки", b.status_text(st))
+        self.assertEqual(b.phase(st), "ready")
+        self.assertEqual(b.start_contest(st, config((17, 18), base=st["contest_id"])), 1)
+        self.assertTrue(st["past_contests"][0]["variants"][0]["sold"]["17"]["free_gift"])
+        self.assertFalse(b.orders(st))
+
+    async def test_anonymous_binding_hint(self):
+        m = message(101, "/setgroup")
+        m.sender_chat = m.chat
+        await b.set_group(m)
+        self.assertIn("личного профиля", m.answer.await_args.args[0])
+        m.bot.pin_chat_message.assert_not_called()
+        self.assertIsNone((await self.store.run())["group_id"])
+
+
 if __name__ == "__main__":
     unittest.main()
