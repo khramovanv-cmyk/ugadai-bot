@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import contest_catalog as catalog
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import (
     TelegramAPIError,
@@ -393,6 +395,8 @@ def availability(v):
 
 def status_text(st, limit=None, for_admin=False):
     if not st["variants"]:
+        if st.get("finished"):
+            return "🏁 Розыгрыш завершён. Спасибо за участие!"
         return "Конкурс ещё не запущен."
     header = f"{st['title']}\n{st['subtitle']}".strip()
     if len(st["variants"]) == 2:
@@ -409,6 +413,8 @@ def status_text(st, limit=None, for_admin=False):
         footer = (f"Броней без чека — {len(orders(st, status='open'))}. "
                   f"Чеков на проверку — {len(orders(st, status='pending'))}.")
     if for_admin:
+        if phase(st) == "ready":
+            footer += "\nОткрой «Список» для эфира. После публикации видео нажми «🏁 Завершить»."
         gifts = len(orders(st, status="gift"))
         if gifts:
             footer += f"\n🎁 Призовых билетов — {gifts}. Имена — в разделе «Список»."
@@ -457,11 +463,15 @@ def is_linked(m, st):
 
 
 GIFT_BUTTON = "🎁 Выдать билет"
+DELETE_BUTTON = "🗑 Удалить конкурс"
+FINISH_BUTTON = "🏁 Завершить"
+ARCHIVE_BUTTON = "📁 Архив"
 ADMIN_KB = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="Новый конкурс")],
+        [KeyboardButton(text="Новый конкурс"), KeyboardButton(text=ARCHIVE_BUTTON)],
         [KeyboardButton(text="Статус"), KeyboardButton(text="Список")],
         [KeyboardButton(text="Чеки"), KeyboardButton(text=GIFT_BUTTON)],
+        [KeyboardButton(text=FINISH_BUTTON), KeyboardButton(text=DELETE_BUTTON)],
     ],
     resize_keyboard=True,
 )
@@ -504,6 +514,9 @@ CONTROL = PUBLIC + [
     ("list", "Список участников"),
     ("checks", "Чеки на проверку"),
     ("history", "Проверенные чеки"),
+    ("finishcontest", "Завершить после эфира"),
+    ("archive", "Архив конкурсов"),
+    ("deletecontest", "Удалить конкурс или вариант"),
     ("cancel", "Выйти из настройки"),
 ]
 
@@ -637,6 +650,9 @@ async def start(message: Message, state: FSMContext):
         vi = int(match[1]) if match else -1
 
         def choose(st):
+            # Legacy links contain only an array index, which can now point to another price.
+            if st.get("indices_changed"):
+                return None
             return st if select_variant(st, m.chat.id, m.from_user.id, vi) else None
 
         st = await store.run(choose)
@@ -734,6 +750,9 @@ def reserve(st, m, numbers):
         return None, "Конкурс ещё не запущен." if private(m) else ""
     if len(numbers) > 100:
         return None, "Укажите не более 100 номеров за один раз."
+    if st["selections"].get(selection_key(m.chat.id, uid), {}).get("vi") == -1:
+        st["selections"].pop(selection_key(m.chat.id, uid), None)
+        return None, "Выбранный вариант закрыт. Проверьте /status и выберите заново."
     possible = [
         i for i, v in enumerate(st["variants"]) if all(v["from_n"] <= n <= v["to_n"] for n in numbers)
     ]
@@ -783,8 +802,11 @@ def reserve(st, m, numbers):
 async def people(message: Message):
     if not admin(message):
         return await deny(message)
-    st = await store.run()
-    lines = ["Участники по вариантам"]
+    await show_people(message, await store.run())
+
+
+async def show_people(message, st):
+    lines = [f"Участники по вариантам · {st['title']}"]
     for i, v in enumerate(st["variants"]):
         lines.append(f"\n{i + 1}. {v['name']}")
         for o in orders(st, vi=i):
@@ -1236,6 +1258,9 @@ NUMERIC = {"from_n", "to_n", "price", "minutes"}
 async def cancel(message: Message, state: FSMContext):
     if not admin(message):
         return await deny(message)
+    if await state.get_state() == ContestMenu.choosing.state:
+        await state.clear()
+        return await message.answer("Действие отменено.", reply_markup=ADMIN_KB)
     giving = await state.get_state() == Gift.entering.state
     await state.clear()
     text = "Выдача отменена." if giving else "Настройка закрыта. Брони и чеки не менялись."
@@ -1278,6 +1303,8 @@ def start_contest(st, d):
 
 
 def add_variants(st, d):
+    catalog.tag_variants(st)
+    st["finished"] = False
     st["contest_id"] = new_id()
     # Старые варианты сохраняют прежние реквизиты даже при изменении новых.
     st.update({k: d[k] for k in ("title", "subtitle", *PAY_FIELDS)})
@@ -1291,8 +1318,180 @@ def add_variants(st, d):
                 "sold": {},
             }
         )
+    catalog.tag_variants(st)
     st["sold_out_sent"] = False
     return len(st["variants"])
+
+
+class ContestMenu(StatesGroup):
+    choosing = State()
+
+
+CATALOG_SECTIONS = {"active": "Текущие", "archive": "Архив", "bin": "Корзина", "finish": "Завершение"}
+CATALOG_STALE = "Данные изменились. Ничего не удалено. Проверь список заново через /deletecontest."
+
+
+def contest_preview(st, area, indices):
+    entry = catalog.entry_for(st, area, indices)
+    lines = [f"{CATALOG_SECTIONS[area]} · «{entry['title']}»"]
+    if entry.get("subtitle"):
+        lines.append(entry["subtitle"])
+    for v in entry["variants"]:
+        busy = sorted(map(int, set(v["reserved"]) | set(v["sold"])))
+        lines.append(f"«{v['name']}» · {v['price']} ₽ · № {v['from_n']}–{v['to_n']}\n"
+                     f"Занято {len(busy)} · {clip(compact(busy), 250)}")
+    counts = defaultdict(int)
+    for order in orders(entry):
+        counts[order.status] += len(order.numbers)
+    lines.append(f"Номеров в брони — {counts['open']}, на проверке — {counts['pending']}, "
+                 f"оплачено — {counts['verified']}, призовых — {counts['gift']}.")
+    if area == "finish":
+        label = None
+        if phase(entry) != "ready":
+            lines.append("Пока нельзя завершить конкурс. Проверь свободные номера, брони и чеки.")
+        else:
+            label = "🏁 Да, эфир проведён"
+            lines.append("Розыгрыш уже состоялся? Убрать конкурс из закрепа и сохранить участников и чеки в архиве?")
+    elif area == "bin":
+        removed = st["removed_contests"][indices[0]]
+        if catalog.restore_active(st, removed):
+            label = "Вернуть в текущие"
+            lines.append("Вернуть в закреп? Истёкшие брони без чека освободятся.")
+        else:
+            label = "Вернуть в архив"
+            lines.append("Вернуть в архив без публикации в группе?")
+    else:
+        label = "Да, удалить"
+        if area == "active":
+            if counts["pending"] or counts["open"]:
+                lines.append("⚠️ Есть незавершённые заявки. После удаления приём чеков по ним прекратится.")
+            if counts["verified"] or counts["gift"]:
+                lines.append("Участники этих вариантов исчезнут из текущего списка.")
+            lines.append("Убрать выбранное из закрепа и перенести в корзину?")
+        else:
+            label = "🗑 Удалить из архива"
+            lines.append("Можно посмотреть участников и чеки или перенести эту запись в корзину.")
+    return "\n\n".join(lines), label, catalog.digest(entry)
+
+
+async def contest_menu(m, state, uid, st, area="active", page=0, indices=None, receipt_page=None):
+    token, actions = new_id(), []
+    data = {"admin": uid, "revision": catalog.revision(st), "area": area, "page": page,
+            "token": token, "actions": actions}
+
+    def option(label, *action):
+        # No names or database indices come from callback_data.
+        actions.append(action)
+        return button(label, f"contest:{token}:{len(actions) - 1}")
+
+    rows = []
+    if indices is None:
+        items = catalog.choices(st, area)
+        page = min(page, max(0, (len(items) - 1) // PAGE))
+        data["page"] = page
+        start = page * PAGE
+        title = CATALOG_SECTIONS[area]
+        text = f"{title} · выбери запись. Следующий шаг — подтверждение." if items else f"{title} · список пуст."
+        rows.extend([option(label, "preview", ids)] for label, ids in items[start:start + PAGE])
+        nav = []
+        if page:
+            nav.append(option("← Назад", "page", area, page - 1))
+        if start + PAGE < len(items):
+            nav.append(option("Дальше →", "page", area, page + 1))
+        if nav:
+            rows.append(nav)
+        if area != "finish":
+            rows.append([option(label, "page", name, 0) for name, label in CATALOG_SECTIONS.items()
+                         if name not in (area, "finish")])
+    else:
+        text, label, signature = contest_preview(st, area, indices)
+        data.update(indices=indices, snapshot=signature)
+        if area == "archive":
+            items = orders(catalog.entry_for(st, area, indices), status="verified")
+            if receipt_page is not None:
+                start = receipt_page * PAGE
+                for order in items[start:start + PAGE]:
+                    await show_receipt(m, order, True)
+                text = f"Архив · проверенные чеки {start + 1}–{min(start + PAGE, len(items))} из {len(items)}."
+                nav = []
+                if start:
+                    nav.append(option("← Ранее", "receipts", receipt_page - 1))
+                if start + PAGE < len(items):
+                    nav.append(option("Ещё →", "receipts", receipt_page + 1))
+                if nav:
+                    rows.append(nav)
+                rows.append([option("К конкурсу", "preview", indices)])
+                label = None
+            else:
+                rows.append([option("Участники", "people")])
+                if items:
+                    rows.append([option(f"Проверенные чеки ({len(items)})", "receipts", 0)])
+        if label:
+            rows.append([option(label, "commit")])
+        rows.append([option("← К списку", "page", area, page)])
+    rows.append([option("Отмена", "cancel")])
+    await state.set_data(data)
+    await state.set_state(ContestMenu.choosing)
+    await say(m, text, inline(rows))
+
+
+@dp.message(F.text, Command("deletecontest", "finishcontest", "archive"))
+@dp.message(F.text.in_({DELETE_BUTTON, FINISH_BUTTON, ARCHIVE_BUTTON}))
+async def delete_contest(message: Message, state: FSMContext):
+    if not admin(message):
+        return await deny(message)
+    if await state.get_state() in (Setup.entering.state, Gift.entering.state):
+        return await message.answer("Сначала заверши текущее действие или отмени его через /cancel.")
+    command = message.text.split("@", 1)[0].split()[0]
+    area = "active"
+    if message.text == ARCHIVE_BUTTON or command == "/archive":
+        area = "archive"
+    elif message.text == FINISH_BUTTON or command == "/finishcontest":
+        area = "finish"
+    await contest_menu(message, state, message.from_user.id, await store.run(), area)
+
+
+@dp.callback_query(F.data.startswith("contest:"))
+async def contest_click(query: CallbackQuery, state: FSMContext):
+    if not admin_callback(query):
+        return await answer(query, "Только для администратора в личном чате.", True)
+    d = await state.get_data()
+    uid, m = query.from_user.id, query.message
+    match = re.fullmatch(r"contest:([a-f0-9]{20}):([0-9]{1,2})", query.data)
+    if (not match or await state.get_state() != ContestMenu.choosing.state or d.get("admin") != uid
+            or d.get("token") != match[1] or int(match[2]) >= len(d["actions"])):
+        return await answer(query, "Эта кнопка устарела. Открой /deletecontest.", True)
+    action, *args = d["actions"][int(match[2])]
+    await answer(query)
+    if action == "commit":
+        async with publish_lock:
+            def apply(st):
+                result = catalog.commit(st, d, uid, now().isoformat(), phase)
+                if result and d["area"] == "bin":
+                    expire(st, now())
+                return result
+            result = await store.run(apply)
+        await state.clear()
+        await remove_buttons(query)
+        return await m.answer(result or CATALOG_STALE, reply_markup=ADMIN_KB)
+    if action == "people":
+        st = await store.run()
+        if tuple(d["revision"]) != catalog.revision(st):
+            return await m.answer(CATALOG_STALE)
+        return await show_people(m, catalog.entry_for(st, d["area"], d["indices"]))
+    await remove_buttons(query)
+    if action == "cancel":
+        await state.clear()
+        return await m.answer("Действие отменено.", reply_markup=ADMIN_KB)
+    st = await store.run()
+    if action == "page":
+        return await contest_menu(m, state, uid, st, *args)
+    if tuple(d["revision"]) != catalog.revision(st):
+        await state.clear()
+        return await m.answer(CATALOG_STALE, reply_markup=ADMIN_KB)
+    if action == "receipts":
+        return await contest_menu(m, state, uid, st, d["area"], d["page"], d["indices"], args[0])
+    await contest_menu(m, state, uid, st, d["area"], d["page"], args[0])
 
 
 class Gift(StatesGroup):
@@ -1689,7 +1888,8 @@ async def media(message: Message):
 
 @dp.message(F.new_chat_members)
 async def greet(message: Message):
-    if not is_linked(message, await store.run()):
+    st = await store.run()
+    if not is_linked(message, st) or not st["variants"]:
         return
     if any(not u.is_bot for u in message.new_chat_members):
         await message.answer(
@@ -1736,6 +1936,8 @@ async def errors(event: ErrorEvent):
     q = event.update.callback_query
     m = event.update.message
     hint = "Не удалось завершить действие. Проверьте /my перед повтором. Не платите повторно."
+    if q and (q.data or "").startswith("contest:") and admin_callback(q):
+        hint = "Не удалось завершить действие. Проверь статус и архив перед повтором."
     if q:
         await answer(q, hint, True)
     elif m and private(m):
@@ -1788,7 +1990,7 @@ async def publish(bot, previous=None):
                 extra = (
                     "\nОткрой «Чеки» или /checks. Сверь переводы перед подтверждением."
                     if stage == "review"
-                    else "\nМожно проводить розыгрыш на видео."
+                    else "\nОткрой «Список» для эфира. После публикации видео нажми «🏁 Завершить»."
                 )
                 for uid in ADMIN_IDS:
                     await optional(
